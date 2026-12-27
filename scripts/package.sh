@@ -33,6 +33,25 @@ EOF
 }
 
 DEVICE=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+# dualboot unixnu patch: make ShengUfs look up the carved unixnu GPT partition (protects Android userdata).
+ROOT_LAYOUT="$DEVICE/drivers/ShengUfs/RootLayout.h"
+if [ ! -f "$ROOT_LAYOUT" ]; then
+  echo "dualboot unixnu patch: missing $ROOT_LAYOUT" >&2
+  exit 1
+fi
+python3 - "$ROOT_LAYOUT" <<'DUALBOOT_UNIXNU_PY'
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+s = p.read_text(encoding='utf-8')
+old = 'static const char wanted[] = "userdata";'
+new = 'static const char wanted[] = "unixnu";'
+if old not in s:
+    raise SystemExit('dualboot unixnu patch: expected RootLayout.h anchor not found')
+p.write_text(s.replace(old, new, 1), encoding='utf-8')
+print('dualboot unixnu patch: ShengUfs RootLayout now targets unixnu partition')
+DUALBOOT_UNIXNU_PY
 OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
