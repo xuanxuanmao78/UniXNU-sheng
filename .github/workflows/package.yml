@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -208,16 +208,127 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - uses: actions/cache/restore@v4
+        id: local-tools-cache
+        with:
+          path: ~/.local
+          key: ci-local-tools-macos26-intel-v2
+
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
+          set -euo pipefail
+          LOCAL_BIN="$HOME/.local/bin"
+          LOCAL_LIB="$HOME/.local/lib"
+          mkdir -p "$LOCAL_BIN" "$LOCAL_LIB" /tmp/ci-tools
+          export PATH="$LOCAL_BIN:$PATH"
+
+          # macos-26-intel already preinstalls llvm@20 (with lld), cmake, ninja, pkgconf, zstd, rustup.
+          # Avoid `brew install llvm` because Homebrew dropped x86_64 bottles and compiles LLVM from source.
+          if [ ! -x "$LOCAL_BIN/ipsw" ] || [ ! -x "$LOCAL_BIN/glslang" ]; then
+            echo "=== Downloading prebuilt ipsw & glslang ==="
+            curl -fsSL "https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz" \
+              | tar -xz -C "$LOCAL_BIN" ipsw
+            curl -fsSL "https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz" \
+              -o /tmp/ci-tools/glslang.tar.gz
+            mkdir -p /tmp/ci-tools/glslang
+            tar -xzf /tmp/ci-tools/glslang.tar.gz -C /tmp/ci-tools/glslang
+            find /tmp/ci-tools/glslang -type f \( -name 'glslang' -o -name 'glslangValidator' \) -exec cp -f {} "$LOCAL_BIN/" \;
+            chmod +x "$LOCAL_BIN/"*
+          fi
+
+          if [ ! -x "$LOCAL_BIN/unifdef" ] || [ ! -x "$LOCAL_BIN/bison" ] || [ ! -x "$LOCAL_BIN/dtc" ] || [ ! -x "$LOCAL_BIN/mtools" ]; then
+            echo "=== Building tiny C tools (unifdef, bison, dtc, mtools) ==="
+            (
+              cd /tmp/ci-tools
+              if [ ! -x "$LOCAL_BIN/unifdef" ]; then
+                curl -fsSL "https://dotat.at/prog/unifdef/unifdef-2.12.tar.gz" | tar -xz
+                make -C unifdef-2.12 unifdef
+                cp -f unifdef-2.12/unifdef "$LOCAL_BIN/unifdef"
+              fi
+
+              if [ ! -x "$LOCAL_BIN/bison" ]; then
+                curl -fsSL "https://ftpmirror.gnu.org/gnu/bison/bison-3.8.2.tar.xz" | tar -xJ
+                (cd bison-3.8.2 && ./configure --prefix="$HOME/.local" >/dev/null && make -j"$(sysctl -n hw.ncpu)" >/dev/null && make install >/dev/null)
+              fi
+
+              if [ ! -x "$LOCAL_BIN/dtc" ] || [ ! -x "$LOCAL_BIN/fdtget" ]; then
+                git clone --depth 1 --branch v1.7.2 https://github.com/dgibson/dtc.git dtc
+                make -C dtc NO_PYTHON=1 NO_YAML=1 EXTRA_CFLAGS="-Wno-error" dtc fdtget fdtput
+                cp -f dtc/dtc dtc/fdtget dtc/fdtput "$LOCAL_BIN/"
+                cp -f dtc/libfdt/libfdt*.dylib* "$LOCAL_LIB/" 2>/dev/null || true
+              fi
+
+              if [ ! -x "$LOCAL_BIN/mtools" ]; then
+                curl -fsSL "https://ftpmirror.gnu.org/gnu/mtools/mtools-4.0.45.tar.bz2" | tar -xj
+                (cd mtools-4.0.45 && ./configure --prefix="$HOME/.local" --without-x --disable-floppyd >/dev/null && make -j"$(sysctl -n hw.ncpu)" mtools >/dev/null && cp -f mtools "$LOCAL_BIN/mtools")
+                for link in mformat mcopy mdir mmd mdel mattrib mlabel minfo mtype; do
+                  ln -sf mtools "$LOCAL_BIN/$link"
+                done
+              fi
+            )
+          fi
+
+          # Rewrite relative libfdt.dylib.1 load command to absolute path in ~/.local/lib
+          LIBFDT_REAL=$(ls "$LOCAL_LIB"/libfdt.dylib.1.* 2>/dev/null | head -n 1 || true)
+          if [ -n "$LIBFDT_REAL" ]; then
+            install_name_tool -id "$LIBFDT_REAL" "$LIBFDT_REAL"
+            codesign --force --sign - "$LIBFDT_REAL" 2>/dev/null || true
+            for bin in fdtget fdtput dtc; do
+              install_name_tool -change libfdt.dylib.1 "$LIBFDT_REAL" "$LOCAL_BIN/$bin" 2>/dev/null || true
+              codesign --force --sign - "$LOCAL_BIN/$bin" 2>/dev/null || true
+            done
+          fi
+          if [ -x "$LOCAL_BIN/glslang" ] && [ ! -e "$LOCAL_BIN/glslangValidator" ]; then
+            ln -sf glslang "$LOCAL_BIN/glslangValidator"
+          fi
+          dtc --version
+          fdtget --version
+          fdtput --version
+          mformat --version
+          bison --version
+          ipsw version
+          glslang --version
+          glslangValidator --version
+
+          LLVM_PREFIX=$(brew --prefix llvm@20 2>/dev/null || brew --prefix llvm@18 2>/dev/null || brew --prefix llvm)
+          LLD_PREFIX="$LLVM_PREFIX"
+          if [ ! -x "$LLD_PREFIX/bin/lld-link" ]; then
+            if [ -x "/usr/local/opt/lld@20/bin/lld-link" ]; then
+              LLD_PREFIX="/usr/local/opt/lld@20"
+            else
+              echo "=== Installing prebuilt lld@20 (20.1.8) x86_64 bottle ==="
+              LLD_TGZ="/tmp/ci-tools/lld20-sonoma.tar.gz"
+              curl -fsSL -H "Authorization: Bearer QQ==" \
+                "https://ghcr.io/v2/homebrew/core/lld/20/blobs/sha256:d4a01c675382bd918542b3a035a8731dd338c94cf1d67769fa2aa5cc84ef4a15" \
+                -o "$LLD_TGZ"
+              echo "d4a01c675382bd918542b3a035a8731dd338c94cf1d67769fa2aa5cc84ef4a15  $LLD_TGZ" | shasum -a 256 -c -
+              mkdir -p /usr/local/Cellar /usr/local/opt
+              tar -xzf "$LLD_TGZ" -C /usr/local/Cellar
+              LLD_CELLAR="/usr/local/Cellar/lld@20/20.1.8"
+              ln -sfn "$LLD_CELLAR" /usr/local/opt/lld@20
+              for d in "$LLD_CELLAR"/lib/liblld*.dylib; do
+                base=$(basename "$d")
+                install_name_tool -id "/usr/local/opt/lld@20/lib/$base" "$d"
+                install_name_tool -change '@@HOMEBREW_PREFIX@@/opt/llvm@20/lib/libLLVM.dylib' '/usr/local/opt/llvm@20/lib/libLLVM.dylib' "$d" 2>/dev/null || true
+                install_name_tool -change '@@HOMEBREW_PREFIX@@/opt/zstd/lib/libzstd.1.dylib' '/usr/local/opt/zstd/lib/libzstd.1.dylib' "$d" 2>/dev/null || true
+                install_name_tool -add_rpath '/usr/local/opt/lld@20/lib' "$d" 2>/dev/null || true
+                codesign --force --sign - "$d" 2>/dev/null || true
+              done
+              install_name_tool -change '@@HOMEBREW_PREFIX@@/opt/llvm@20/lib/libLLVM.dylib' '/usr/local/opt/llvm@20/lib/libLLVM.dylib' "$LLD_CELLAR/bin/lld" 2>/dev/null || true
+              install_name_tool -add_rpath '/usr/local/opt/lld@20/lib' "$LLD_CELLAR/bin/lld" 2>/dev/null || true
+              codesign --force --sign - "$LLD_CELLAR/bin/lld" 2>/dev/null || true
+              LLD_PREFIX="/usr/local/opt/lld@20"
+            fi
+          fi
+          echo "LLVM_PREFIX=$LLVM_PREFIX LLD_PREFIX=$LLD_PREFIX"
+          # Expose matching llvm/lld at /usr/local/opt/llvm and /usr/local/opt/lld for UniXNU EXTRA_BIN
+          ln -sfn "$LLVM_PREFIX" /usr/local/opt/llvm || true
+          ln -sfn "$LLD_PREFIX" /usr/local/opt/lld || true
+
           # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
+            echo "$LOCAL_BIN"
           } >> "$GITHUB_PATH"
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
@@ -225,6 +336,10 @@ jobs:
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
           ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+          ls -la "$TOOLCHAIN_DIR"
+          "$TOOLCHAIN_DIR/clang" --version
+          "$TOOLCHAIN_DIR/lld-link" --version
+          "$TOOLCHAIN_DIR/llvm-lib" --version
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -240,19 +355,35 @@ jobs:
             )
             [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
           fi
-          rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+          echo "RUST_CHANNEL=$RUST_CHANNEL"
+          export RUSTUP_USE_CURL=1
+          rustup toolchain list || true
+          for attempt in 1 2 3 4 5; do
+            if rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src; then
+              break
+            fi
+            echo "rustup attempt $attempt failed, retrying in 8s..." >&2
+            [ "$attempt" -eq 5 ] && exit 1
+            sleep 8
+          done
           rustup default "$RUST_CHANNEL"
 
           # Fail fast, naming the tool, before building.
           ok=1
           for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
-                   mformat mcopy ipsw unifdef zstd; do
+                   mformat mcopy ipsw unifdef zstd bison glslang; do
             command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
           done
           for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
             [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
           done
           [ "$ok" = 1 ]
+
+      - uses: actions/cache/save@v4
+        if: steps.local-tools-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.local
+          key: ci-local-tools-macos26-intel-v2
 
       - name: platform seed
         id: seed-key
